@@ -27,6 +27,15 @@
 //   variation can carry a longer processing time than the others. Left
 //   out, each offering keeps the profile it has.
 //
+//   Etsy only keeps different profiles on different products when
+//   readiness_state_on_property names the property they vary on (same idea
+//   as price_on_property). Without it Etsy answers 200 and silently keeps
+//   one profile for the whole listing. So: send readiness_state_on_property
+//   in the body when profiles differ; the handler refuses a write whose
+//   profiles differ while that list is empty, and on every other write it
+//   sends back what Etsy already has, so a quantity or price update never
+//   wipes per-variation profiles.
+//
 //   Multi-offering products (e.g. per-region pricing): price + quantity
 //   apply to the FIRST offering only, preserving the others' fields.
 //   Callers needing per-offering control can hit Etsy directly through
@@ -93,6 +102,7 @@ type EtsyInventoryResponse = {
   price_on_property?:    number[];
   quantity_on_property?: number[];
   sku_on_property?:      number[];
+  readiness_state_on_property?: number[];
 };
 
 // ─── GET ─────────────────────────────────────────────────────────────────────
@@ -229,6 +239,8 @@ export async function PUT(req: NextRequest) {
   const bodyPriceOnProp = onProp((rawBody as Record<string, unknown>).price_on_property);
   const bodySkuOnProp   = onProp((rawBody as Record<string, unknown>).sku_on_property);
   const bodyQtyOnProp   = onProp((rawBody as Record<string, unknown>).quantity_on_property);
+  // Which property the processing profile varies on (see the header note).
+  const bodyReadinessOnProp = onProp((rawBody as Record<string, unknown>).readiness_state_on_property);
 
   if (!Array.isArray(updates) || updates.length === 0) {
     return NextResponse.json(
@@ -445,7 +457,8 @@ export async function PUT(req: NextRequest) {
   const onPropChanged =
     (bodyPriceOnProp !== undefined && !arrEq(bodyPriceOnProp, current.price_on_property)) ||
     (bodySkuOnProp   !== undefined && !arrEq(bodySkuOnProp,   current.sku_on_property)) ||
-    (bodyQtyOnProp   !== undefined && !arrEq(bodyQtyOnProp,   current.quantity_on_property));
+    (bodyQtyOnProp   !== undefined && !arrEq(bodyQtyOnProp,   current.quantity_on_property)) ||
+    (bodyReadinessOnProp !== undefined && !arrEq(bodyReadinessOnProp, current.readiness_state_on_property));
 
   if (changingUpdates.length === 0 && !onPropChanged) {
     return NextResponse.json(
@@ -522,7 +535,29 @@ export async function PUT(req: NextRequest) {
     price_on_property:    bodyPriceOnProp ?? current.price_on_property    ?? [],
     quantity_on_property: bodyQtyOnProp   ?? current.quantity_on_property ?? [],
     sku_on_property:      bodySkuOnProp   ?? current.sku_on_property      ?? [],
+    // Always sent: left out, Etsy would fall back to one profile for the
+    // whole listing and drop any per-variation profiles.
+    readiness_state_on_property: bodyReadinessOnProp ?? current.readiness_state_on_property ?? [],
   };
+
+  // Different profiles on different products need the property they vary on.
+  // Etsy would answer 200 and keep a single profile, so refuse here instead.
+  const outProfiles = new Set(
+    mergedProducts.flatMap(p => p.offerings.map(o => o.readiness_state_id).filter(Boolean))
+  );
+  if (outProfiles.size > 1 && putBody.readiness_state_on_property.length === 0) {
+    return NextResponse.json(
+      {
+        error: {
+          code:    "READINESS_ON_PROPERTY_REQUIRED",
+          status:  400,
+          message: "Products on this listing would carry different processing profiles, but readiness_state_on_property is empty.",
+          hint:    "Send readiness_state_on_property: [property_id] in the body, naming the variation property the profile varies on (see property_values in GET /listings/inventory).",
+        },
+      },
+      { status: 400, headers: corsHeaders() }
+    );
+  }
 
   // ── Write merged inventory back ────────────────────────────────────────────
   const writeUrl = withVariationsParam(`${ETSY_BASE}/application/listings/${listingId}/inventory`);
