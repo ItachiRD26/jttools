@@ -14,12 +14,18 @@
 //   /listings/inventory.
 //
 // PUT /api/v1/listings/inventory?listing_id=X&shop_id=Y
-//   Body: { products: [{ product_id, sku?, price?, quantity? }, ...] }
+//   Body: { products: [{ product_id, sku?, price?, quantity?, readiness_state_id? }, ...] }
 //   OAuth-required (listings_w). Etsy demands the full inventory shape on
 //   every PUT — this handler fetches current inventory, merges any of
-//   {sku, price, quantity} changes by product_id, and writes back.
-//   Consumer only sends the changes; every product row must include at
-//   least one of the three optional fields.
+//   {sku, price, quantity, readiness_state_id} changes by product_id, and
+//   writes back. Consumer only sends the changes; every product row must
+//   include at least one of the four optional fields.
+//
+//   readiness_state_id is the processing profile of that product (one
+//   variation): a real id from GET /stores/{shopId}/processing-profiles/live.
+//   It is set on every non-deleted offering of the product, so one
+//   variation can carry a longer processing time than the others. Left
+//   out, each offering keeps the profile it has.
 //
 //   Multi-offering products (e.g. per-region pricing): price + quantity
 //   apply to the FIRST offering only, preserving the others' fields.
@@ -53,6 +59,10 @@ interface ProductUpdate {
    *  quantity alone. Applies to the first non-deleted offering
    *  (Etsy's canonical primary). Set to 0 to mark out of stock. */
   quantity?:  number;
+  /** Processing profile (Etsy "readiness state definition") for this
+   *  product. Undefined = every offering keeps the one it has. When
+   *  set, applies to every non-deleted offering of the product. */
+  readiness_state_id?: number;
 }
 
 /** Legacy alias for callers that only pass {product_id, sku}. */
@@ -278,13 +288,24 @@ export async function PUT(req: NextRequest) {
       rec.quantity = q;
     }
 
+    if (u?.readiness_state_id !== undefined && u.readiness_state_id !== null) {
+      const r = Number(u.readiness_state_id);
+      if (!Number.isInteger(r) || r <= 0) {
+        return NextResponse.json(
+          { error: { code: "INVALID_REQUEST", status: 400, message: `products[${i}].readiness_state_id must be a positive integer.` } },
+          { status: 400, headers: corsHeaders() }
+        );
+      }
+      rec.readiness_state_id = r;
+    }
+
     // Row must actually change SOMETHING. Otherwise we'd read+merge
     // for nothing and return "no changes" — but that's confusing at
     // the API surface. Reject with a clear message so the caller
     // realizes they forgot to send any field.
-    if (rec.sku === undefined && rec.price === undefined && rec.quantity === undefined) {
+    if (rec.sku === undefined && rec.price === undefined && rec.quantity === undefined && rec.readiness_state_id === undefined) {
       return NextResponse.json(
-        { error: { code: "INVALID_REQUEST", status: 400, message: `products[${i}] must include at least one of: sku, price, quantity.` } },
+        { error: { code: "INVALID_REQUEST", status: 400, message: `products[${i}] must include at least one of: sku, price, quantity, readiness_state_id.` } },
         { status: 400, headers: corsHeaders() }
       );
     }
@@ -409,7 +430,10 @@ export async function PUT(req: NextRequest) {
     const skuChanges   = u.sku      !== undefined && u.sku      !== curSku;
     const priceChanges = u.price    !== undefined && u.price    !== curPrice;
     const qtyChanges   = u.quantity !== undefined && u.quantity !== curQty;
-    if (skuChanges || priceChanges || qtyChanges) changingUpdates.push(u);
+    // The profile changes when any non-deleted offering carries another one.
+    const profileChanges = u.readiness_state_id !== undefined &&
+      (p.offerings ?? []).some(o => o.is_deleted !== true && o.readiness_state_id !== u.readiness_state_id);
+    if (skuChanges || priceChanges || qtyChanges || profileChanges) changingUpdates.push(u);
   }
   const skipped = validatedUpdates.length - changingUpdates.length;
 
@@ -484,7 +508,8 @@ export async function PUT(req: NextRequest) {
           quantity:   outQty,
           is_enabled: o.is_enabled !== false,
         };
-        if (o.readiness_state_id) offering.readiness_state_id = o.readiness_state_id;
+        const outProfile = u?.readiness_state_id ?? o.readiness_state_id;
+        if (outProfile) offering.readiness_state_id = outProfile;
         return offering;
       }),
     };
