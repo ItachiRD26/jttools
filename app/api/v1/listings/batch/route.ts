@@ -6,6 +6,10 @@
 // Shop, User, Personalization, BuyerPrice) — saves N follow-up calls
 // per listing on sync.
 //
+// Optional `buyer_country` (two letters, e.g. US) goes with
+// includes=BuyerPrice, which Etsy refuses without it. BuyerPrice is what
+// a buyer pays after the shop's sale; `price` is the one before it.
+//
 // Optional `shop_id` upgrades the call to authenticated (uses the
 // shop's OAuth token). Required for:
 //   - Fetching draft listings (Etsy's public batch endpoint only returns
@@ -181,6 +185,10 @@ export async function GET(req: NextRequest) {
   upstream.searchParams.set("listing_ids", ids.join(","));
   if (passthroughIncludes.length > 0) {
     upstream.searchParams.set("includes", passthroughIncludes.join(","));
+  }
+  const buyerCountry = req.nextUrl.searchParams.get("buyer_country")?.trim().toUpperCase();
+  if (buyerCountry && passthroughIncludes.includes("BuyerPrice")) {
+    upstream.searchParams.set("buyer_country", buyerCountry);
   }
 
   const baseRes = await fetch(upstream.toString(), {
